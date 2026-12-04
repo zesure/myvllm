@@ -12,8 +12,8 @@ myvllm/
 │   ├── sampling_params.py       # 单个请求的采样参数
 │   ├── engine/
 │   │   ├── __init__.py
-│   │   ├── sequence.py          # 请求生命周期与 block_table
-│   │   ├── block_manager.py     # 物理 KV Block 分配器（纯 CPU 逻辑）
+│   │   ├── sequence.py          # 请求生命周期与 token 状态
+│   │   ├── block_manager.py     # 物理 KV Block 分配与块表管理（纯 CPU 逻辑）
 │   │   ├── scheduler.py         # Continuous Batching 调度器（waiting/running + 抢占）
 │   │   ├── model_runner.py      # KV 显存分配、batch 打包、模型前向与采样
 │   │   └── llm_engine.py        # 引擎总入口（Tokenizer + Scheduler + ModelRunner）
@@ -29,15 +29,17 @@ myvllm/
 │   ├── models/
 │   │   ├── __init__.py
 │   │   └── qwen3.py             # 手写 Qwen3ForCausalLM
-│   └── utils/
-│       ├── __init__.py
-│       ├── context.py           # ForwardContext（透传 PagedAttention 元数据）
-│       └── loader.py            # Safetensors 权重加载器
-├── tests/
-│   ├── test_sequence.py
-│   ├── test_block_manager.py
-│   ├── test_scheduler.py
-│   └── test_qwen3_parity.py     # 与 HF 参考模型进行 logits 精度对拍
+│   ├── utils/
+│   │   ├── __init__.py
+│   │   ├── context.py           # ForwardContext（透传 PagedAttention 元数据）
+│   │   └── loader.py            # Safetensors 权重加载器
+│   └── test/
+│       ├── test_config.py
+│       ├── test_sampling_params.py
+│       ├── test_sequence.py
+│       ├── test_block_manager.py
+│       ├── test_scheduler.py
+│       └── test_qwen3_parity.py # 规划中：与 HF 参考模型进行 logits 精度对拍
 ├── docs/
 │   └── design.md
 ├── PROGRESS.md
@@ -47,7 +49,7 @@ myvllm/
 
 ### 基线参考说明
 
-代码库从干净的 `caed655` 起步（无需迁移历史原型文件）；`tests/test_qwen3_parity.py` 将直接加载本地 Hugging Face `Qwen3-1.7B` checkpoint 作为精度对拍基准。
+代码库从干净的 `caed655` 起步（无需迁移历史原型文件）；测试统一位于 `myvllm/test/`。目录图包含规划模块；当前已实现 `sequence.py`、`block_manager.py`、`scheduler.py` 及其测试，模型对拍测试尚未实现；后续 `myvllm/test/test_qwen3_parity.py` 将直接加载本地 Hugging Face `Qwen3-1.7B` checkpoint 作为精度对拍基准。
 
 ---
 
@@ -94,12 +96,17 @@ class SequenceStatus(Enum):
 
 
 class Sequence:
+    def __init__(
+        self,
+        token_ids: list[int],
+        sampling_params: SamplingParams | None = None,
+    ) -> None: ...
+
     seq_id: int
     status: SequenceStatus
     token_ids: list[int]
     num_prompt_tokens: int
     num_cached_tokens: int             # 为 Prefix Caching / Chunked Prefill 预留
-    block_table: list[int]             # 逻辑 block 下标 -> 物理 block_id
     sampling_params: SamplingParams
 
     @property
@@ -107,17 +114,21 @@ class Sequence:
     @property
     def num_completion_tokens(self) -> int: ...
     @property
-    def num_blocks(self) -> int: ...
-    @property
     def last_token(self) -> int: ...
-    @property
-    def last_block_num_tokens(self) -> int: ...
     @property
     def is_finished(self) -> bool: ...
 
     def append_token(self, token_id: int) -> None: ...
-    def block(self, i: int) -> list[int]: ...
 ```
+
+块大小的默认值仅由 `EngineConfig.kvcache_block_size` 定义，`Sequence` 不再持有 `block_size` 或 `block_table`，只负责维护请求本身的 token 与状态；分页计算与逻辑块到物理块的映射表由 `BlockManager` 集中维护：
+
+```python
+seq = Sequence(token_ids, sampling_params)
+block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+```
+
+此示例要求 `config.num_kvcache_blocks` 已经解析为正数；当前单测显式指定，后续由 `ModelRunner` 计算实际容量。
 
 ### 3. 物理块管理器（`engine/block_manager.py`）
 
@@ -132,6 +143,9 @@ class Block:
 class BlockManager:
     def __init__(self, num_blocks: int, block_size: int) -> None: ...
 
+    def num_blocks_needed(self, seq: Sequence) -> int: ...
+    def get_block_table(self, seq: Sequence) -> tuple[int, ...]: ...
+
     def can_allocate(self, seq: Sequence) -> bool: ...
     def allocate(self, seq: Sequence) -> None: ...
     def deallocate(self, seq: Sequence) -> None: ...
@@ -139,6 +153,10 @@ class BlockManager:
     def can_append(self, seq: Sequence) -> bool: ...
     def may_append(self, seq: Sequence) -> None: ...
 ```
+
+当前基础实现不共享物理块，`ref_count` 为 0（空闲）或 1（占用）。块表仅在管理器私有字典 `_allocations` 中维护，对外通过 `get_block_table(seq)` 返回只读元组，避免外部意外篡改。调用顺序为 `allocate(seq)` → 生成并执行 `seq.append_token(token_id)` → 下一次前向前执行 `can_append(seq)` / `may_append(seq)`；这两个追加接口通过 `num_blocks_needed(seq)` 检查当前 `token_ids` 所需容量，不提前为尚未追加的 token 预留块。
+
+容量不足时，查询接口返回 `False`，分配接口抛出 `RuntimeError` 且不改变块分配状态；调用方需回收其他请求的块或抢占后再重试。回收操作保持幂等：释放分配记录并将 `num_cached_tokens` 归零，保留 token 内容，便于后续重新 prefill。
 
 ### 4. 调度器（`engine/scheduler.py`）
 
@@ -223,4 +241,4 @@ class LLMEngine:
 ## Phase 2 与 Phase 3 扩展接缝
 
 - **Phase 2（张量并行 TP）**：`layers/linear.py` 和 `layers/embed_head.py` 按 `ColumnParallel` / `RowParallel` 边界设计，`models/qwen3.py` 结构无需大改；`Scheduler` 仍保持单进程运行，只需将 `ModelRunner.run(seqs, is_prefill)` 改为向各 TP rank 广播执行即可。
-- **Phase 3（Prefill/Decode 分离）**：`Scheduler.schedule()` 通过 `is_prefill` 天然隔离 prefill 和 decode 步骤；预分配的 KV Cache 完全按 `block_id` 索引，后续可直接依据 `seq.block_table` 将 prefill 实例产生的 KV Block 传输给 decode 实例。
+- **Phase 3（Prefill/Decode 分离）**：`Scheduler.schedule()` 通过 `is_prefill` 天然隔离 prefill 和 decode 步骤；预分配的 KV Cache 完全按 `block_id` 索引，后续可直接依据块表（由 `BlockManager.get_block_table(seq)` 获取）将 prefill 实例产生的 KV Block 传输给 decode 实例。
